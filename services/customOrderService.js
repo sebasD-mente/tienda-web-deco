@@ -280,6 +280,148 @@ export async function notifySalesModuleNewOrder(createdOrder, options = {}) {
 }
 
 /**
+ * Emite el Webhook Push asíncrono no bloqueante (web_order.deleted) hacia Modulo_Ventas
+ * cuando un administrador elimina un pedido en decovintage.online.
+ */
+export async function notifySalesModuleOrderDeleted(deletedOrder, options = {}) {
+  const secret = String(
+    options.secret ??
+    process.env.WEB_ORDERS_WEBHOOK_SECRET ??
+    process.env.CATALOG_WEBHOOK_SECRET ??
+    ''
+  ).trim();
+
+  if (!secret) {
+    return { sent: false, reason: 'missing_secret' };
+  }
+
+  const orderNumber = String(deletedOrder?.orderNumber || '').trim().replace(/^#/, '');
+  const externalOrderId = String(deletedOrder?.id || deletedOrder?.externalOrderId || '').trim();
+
+  if (!orderNumber && !externalOrderId) {
+    return { sent: false, reason: 'missing_order_identifiers' };
+  }
+
+  const baseUrl = String(options.baseUrl || getSalesModuleBaseUrl()).trim().replace(/\/+$/, '');
+  const endpoint = `${baseUrl}/api/webhooks/web-orders`;
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 5000;
+  const fetchFn = options.fetchImpl || activeWebhookFetch || globalThis.fetch;
+
+  if (typeof fetchFn !== 'function') {
+    return { sent: false, reason: 'fetch_unavailable' };
+  }
+
+  const payload = {
+    event: 'web_order.deleted',
+    orderNumber,
+    externalOrderId,
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+
+  try {
+    const response = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-webhook-secret': secret,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      console.warn(
+        `[CustomOrderService] Webhook S2S (web_order.deleted) respondió HTTP ${response.status} para ${orderNumber || externalOrderId}.`
+      );
+      return { sent: false, status: response.status };
+    }
+
+    return { sent: true, status: response.status };
+  } catch (err) {
+    console.warn(
+      `[CustomOrderService] Push S2S (web_order.deleted) diferido para ${orderNumber || externalOrderId} (${err?.name === 'AbortError' ? 'timeout' : err?.message || 'network_error'}). Reconciliable vía Pull /integration/inbox?status=ALL.`
+    );
+    return { sent: false, error: err?.message || 'network_error' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Emite el Webhook Push asíncrono no bloqueante (web_order.status_updated) hacia Modulo_Ventas
+ * cuando un administrador cambia manualmente el estado de un pedido en decovintage.online.
+ */
+export async function notifySalesModuleOrderStatusUpdated(updatedOrder, options = {}) {
+  const secret = String(
+    options.secret ??
+    process.env.WEB_ORDERS_WEBHOOK_SECRET ??
+    process.env.CATALOG_WEBHOOK_SECRET ??
+    ''
+  ).trim();
+
+  if (!secret) {
+    return { sent: false, reason: 'missing_secret' };
+  }
+
+  const orderNumber = String(updatedOrder?.orderNumber || '').trim().replace(/^#/, '');
+  const status = String(updatedOrder?.status || '').trim().toUpperCase();
+
+  if (!orderNumber || !status) {
+    return { sent: false, reason: 'missing_order_or_status' };
+  }
+
+  const baseUrl = String(options.baseUrl || getSalesModuleBaseUrl()).trim().replace(/\/+$/, '');
+  const endpoint = `${baseUrl}/api/webhooks/web-orders`;
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 5000;
+  const fetchFn = options.fetchImpl || activeWebhookFetch || globalThis.fetch;
+
+  if (typeof fetchFn !== 'function') {
+    return { sent: false, reason: 'fetch_unavailable' };
+  }
+
+  const payload = {
+    event: 'web_order.status_updated',
+    orderNumber,
+    status,
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+
+  try {
+    const response = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-webhook-secret': secret,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      console.warn(
+        `[CustomOrderService] Webhook S2S (web_order.status_updated) respondió HTTP ${response.status} para ${orderNumber}.`
+      );
+      return { sent: false, status: response.status };
+    }
+
+    return { sent: true, status: response.status };
+  } catch (err) {
+    console.warn(
+      `[CustomOrderService] Push S2S (web_order.status_updated) diferido para ${orderNumber} (${err?.name === 'AbortError' ? 'timeout' : err?.message || 'network_error'}). Reconciliable vía Pull /integration/inbox?status=ALL.`
+    );
+    return { sent: false, error: err?.message || 'network_error' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Genera un código de cotización único, legible y memorable (ej. "CP-4821")
  */
 function generateOrderNumber() {
@@ -614,17 +756,29 @@ export async function getCustomOrderById(id) {
 }
 
 /**
- * Actualiza el estado de una orden personalizada
+ * Actualiza el estado de una orden personalizada (acción manual del Admin en decovintage.online)
+ * y notifica asíncronamente a Modulo_Ventas sin bloquear al administrador.
  */
 export async function updateCustomOrderStatus(id, status) {
-  return await activeOrderDb.customOrder.update({
+  const updatedOrder = await activeOrderDb.customOrder.update({
     where: { id },
     data: { status }
   });
+
+  Promise.resolve()
+    .then(() => notifySalesModuleOrderStatusUpdated(updatedOrder))
+    .catch((err) => {
+      console.warn(
+        `[CustomOrderService] Error inesperado en Push S2S (web_order.status_updated) para ${updatedOrder?.orderNumber || id}:`,
+        err?.message || err
+      );
+    });
+
+  return updatedOrder;
 }
 
 /**
- * Elimina una orden personalizada de la base de datos
+ * Elimina una orden personalizada de la base de datos y notifica asíncronamente a Modulo_Ventas.
  */
 export async function deleteCustomOrder(id) {
   const order = await activeOrderDb.customOrder.findUnique({ where: { id } });
@@ -643,7 +797,19 @@ export async function deleteCustomOrder(id) {
     }
   }
 
-  return await activeOrderDb.customOrder.delete({
+  const deletedOrder = await activeOrderDb.customOrder.delete({
     where: { id }
   });
+
+  const targetOrder = deletedOrder || order;
+  Promise.resolve()
+    .then(() => notifySalesModuleOrderDeleted(targetOrder))
+    .catch((err) => {
+      console.warn(
+        `[CustomOrderService] Error inesperado en Push S2S (web_order.deleted) para ${targetOrder?.orderNumber || id}:`,
+        err?.message || err
+      );
+    });
+
+  return deletedOrder;
 }

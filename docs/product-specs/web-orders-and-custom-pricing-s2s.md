@@ -1,7 +1,7 @@
 # Especificación de Producto e Integración S2S: Cotizador Canónico de Medidas Especiales y Bandeja de Pedidos Web (`deco-vintage-web` <-> `Modulo_Ventas`)
 
 - **ID de Especificación:** `SPEC-2026-11-18-WEB-ORDERS-S2S`
-- **Estado:** Implementado y certificado de punta a punta (`feat-002`, `feat-003` y `feat-004` en `done`)
+- **Estado:** Bloques A–C (`feat-002`..`feat-005`) en `done`; Bloque D (`feat-006` — Push S2S `web_order.deleted` y `web_order.status_updated`) declarado y listo para ejecución en sesión limpia
 - **Repositorios involucrados:** `Web Deco Vintage Proyect` (`https://decovintage.online`) -> `Modulo_Ventas` (`https://ventas.decovintage.online`)
 - **Regla de Oro de Frontera:** **PROHIBIDO conectar bases de datos cruzadas** o leer/modificar `.env` / `.env.local`. Toda comunicación entre sistemas ocurre exclusivamente vía HTTPS Server-to-Server (`x-webhook-secret` comparado con `safeCompare` en tiempo constante).
 
@@ -186,3 +186,70 @@ Extender `model CustomOrder` manteniendo compatibilidad total con registros exis
    - Registrar primero en `POST /api/custom-orders` con `orderSource: 'WEB_QUICK_POSTER'` (con timeout/fallback seguro a WhatsApp si falla la red) e incluir el código `#CP-XXXX`, cantidad y datos del cliente en el mensaje de WhatsApp.
 4. **Panel Administrativo (`src/components/admin/AdminCustomOrdersTab.jsx`)**:
    - Soportar filtro, color/badge y opción de selector para el estado `'IMPORTADO'`, mostrando `order.externalSaleNumber` (ej. venta vinculada en `Modulo_Ventas`), canal (`orderSource`) y datos estructurados del cliente (`customerName`, `customerPhone`, `customerDepartment`, `customerAddress`).
+
+---
+
+## 5. Bloque D (`feat-006`) — Webhook Push S2S al Eliminar o Cambiar Estado de Pedidos (`web_order.deleted` y `web_order.status_updated`)
+
+### 5.1 Contexto de Coordinación S2S con `Modulo_Ventas` (`feat-026`)
+Cuando un administrador en `https://decovintage.online/admin` elimina una cotización/pedido de prueba o no efectuado (`DELETE /api/custom-orders/:id`) o cambia manualmente su estado (`PATCH /api/custom-orders/:id/status`), `Modulo_Ventas` (`https://ventas.decovintage.online`) debe enterarse **en tiempo real (< 100 ms)** mediante Webhook Push S2S hacia `POST ${getSalesModuleBaseUrl()}/api/webhooks/web-orders`, además del mecanismo Pull de reconciliación `GET /api/custom-orders/integration/inbox?status=ALL&limit=200` que `services/customOrderService.js:538` ya soporta.
+
+### 5.2 Emisión de `web_order.deleted` en `deleteCustomOrder(id)` (`services/customOrderService.js`)
+1. **Función exportada `notifySalesModuleOrderDeleted(deletedOrder, options = {})`**:
+   - Utiliza exactamente el mismo mecanismo Zero-Trust y *fail-open* no bloqueante que `notifySalesModuleNewOrder`:
+     - Secreto: `options.secret ?? process.env.WEB_ORDERS_WEBHOOK_SECRET ?? process.env.CATALOG_WEBHOOK_SECRET ?? ''`. Si está vacío, retorna `{ sent: false, reason: 'missing_secret' }`.
+     - Endpoint: `POST ${baseUrl}/api/webhooks/web-orders` (donde `baseUrl = options.baseUrl || getSalesModuleBaseUrl()`).
+     - Timeout: `AbortController` de `5000ms` (`options.timeoutMs`) con `timer.unref()` y `clearTimeout(timer)` en `finally`.
+     - Costura de prueba (`Capability Seam`): `options.fetchImpl || activeWebhookFetch || globalThis.fetch`.
+   - Normaliza `orderNumber = String(deletedOrder?.orderNumber || '').trim().replace(/^#/, '')` y `externalOrderId = String(deletedOrder?.id || deletedOrder?.externalOrderId || '').trim()`. Si ambos faltan, retorna `{ sent: false, reason: 'missing_order_identifiers' }`.
+   - **Headers**:
+     - `Content-Type: application/json`
+     - `x-webhook-secret: <secret>`
+   - **Body JSON exacto**:
+     ```json
+     {
+       "event": "web_order.deleted",
+       "orderNumber": "CP-872579",
+       "externalOrderId": "uuid-de-la-orden"
+     }
+     ```
+2. **Disparo en `deleteCustomOrder(id)`**:
+   - Si `findUnique({ where: { id } })` devuelve `null`, `deleteCustomOrder(id)` retorna `null` y **NO emite ningún webhook**.
+   - Justo después de `const deletedOrder = await activeOrderDb.customOrder.delete({ where: { id } });`, disparar de forma asíncrona no bloqueante:
+     ```js
+     const targetOrder = deletedOrder || order;
+     Promise.resolve()
+       .then(() => notifySalesModuleOrderDeleted(targetOrder))
+       .catch((err) => {
+         console.warn(
+           `[CustomOrderService] Error inesperado en Push S2S (web_order.deleted) para ${targetOrder?.orderNumber || id}:`,
+           err?.message || err
+         );
+       });
+     return deletedOrder;
+     ```
+
+### 5.3 Emisión de `web_order.status_updated` en `updateCustomOrderStatus(id, status)` y Candado Anti-Bucle S2S
+1. **Función exportada `notifySalesModuleOrderStatusUpdated(updatedOrder, options = {})`**:
+   - Mismo patrón `AbortController` (`5000ms`), cabecera `x-webhook-secret` y manejo *fail-open* sin lanzar excepciones hacia el caller HTTP.
+   - Normaliza `orderNumber = String(updatedOrder?.orderNumber || '').trim().replace(/^#/, '')` y `status = String(updatedOrder?.status || '').trim().toUpperCase()`. Si falta `orderNumber` o `status`, retorna `{ sent: false, reason: 'missing_order_or_status' }`.
+   - **Headers**:
+     - `Content-Type: application/json`
+     - `x-webhook-secret: <secret>`
+   - **Body JSON exacto**:
+     ```json
+     {
+       "event": "web_order.status_updated",
+       "orderNumber": "CP-872579",
+       "status": "CANCELADO"
+     }
+     ```
+2. **Disparo en `updateCustomOrderStatus(id, status)`**:
+   - Justo después de `const updatedOrder = await activeOrderDb.customOrder.update({ where: { id }, data: { status } });`, disparar de forma asíncrona no bloqueante `notifySalesModuleOrderStatusUpdated(updatedOrder)` con `.catch(...)` seguro y retornar `updatedOrder`.
+3. **REGLA CRÍTICA ANTI-ECO CIRCULAR (`updateCustomOrderIntegrationStatus`)**:
+   - `updateCustomOrderIntegrationStatus(orderNumber, { status, externalSaleNumber })` (invocada por el callback entrante `PATCH /api/custom-orders/integration/:orderNumber/status` desde `Modulo_Ventas`) **TIENE ESTRICTAMENTE PROHIBIDO** emitir `web_order.status_updated` o invocar `updateCustomOrderStatus`. Solo los cambios manuales efectuados por el administrador en `decovintage.online/admin` (`PATCH /api/custom-orders/:id/status`) emiten `web_order.status_updated`.
+
+### 5.4 Criterios de Verificación en `tests/web-orders-s2s-integration.test.js`
+1. Verificar que `DELETE /api/custom-orders/:id` (y `deleteCustomOrder(id)`) elimina la orden y envía `POST /api/webhooks/web-orders` con `event: 'web_order.deleted'`, `orderNumber` limpio (sin `#`) y `externalOrderId`, sin fallar ni bloquear el `200 OK` del admin si la red remota da timeout o error (`fail-open`), y sin emitir webhook cuando el `id` no existe (`404`).
+2. Verificar que `PATCH /api/custom-orders/:id/status` (y `updateCustomOrderStatus(id, 'CANCELADO')`) actualiza el estado y envía `POST /api/webhooks/web-orders` con `event: 'web_order.status_updated'`, `orderNumber` y `status: 'CANCELADO'`, sin fallar si `Modulo_Ventas` no responde, mientras que `PATCH /api/custom-orders/integration/:orderNumber/status` (`updateCustomOrderIntegrationStatus`) **no** emite ningún webhook (`capturedWebhooks.length === 0`).
+3. Verificar que `GET /api/custom-orders/integration/inbox?status=ALL&limit=200` devuelve todas las órdenes activas de cualquier estado para reconciliación Pull S2S y excluye inmediatamente las órdenes eliminadas.

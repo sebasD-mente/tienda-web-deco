@@ -28,6 +28,8 @@ import {
   mapCanonicalMaterial,
   buildWebOrderPayload,
   notifySalesModuleNewOrder,
+  notifySalesModuleOrderDeleted,
+  notifySalesModuleOrderStatusUpdated,
   __setCustomOrderDbForTests,
   __setWebhookFetchForTests,
 } from '../services/customOrderService.js';
@@ -732,6 +734,247 @@ describe('🔗 Suite S2S: Bandeja de Pedidos Web y Sincronización con Modulo_Ve
         const diskFile = path.join(projectRoot, 'public', relLocal.replace(/^\/+/, ''));
         if (fs.existsSync(diskFile)) fs.unlinkSync(diskFile);
       }
+    });
+  });
+
+  describe('5. Webhooks Push S2S de Ciclo de Vida (web_order.deleted y web_order.status_updated) y Reconciliación ALL (feat-006)', () => {
+    it('DELETE /api/custom-orders/:id emite web_order.deleted con orderNumber limpio y externalOrderId, da 404 sin webhook si no existe y es fail-open ante caídas de red', async () => {
+      const seeded = await mockDb.customOrder.create({
+        data: {
+          orderNumber: 'CP-872579',
+          orderSource: 'WEB_CART',
+          totalPrice: 130,
+          totalUnits: 2,
+          status: 'PENDIENTE',
+          customerName: 'Cliente Prueba Eliminación',
+          customerPhone: '50255112233',
+          items: [],
+        },
+      });
+
+      // 1. Intento de eliminar ID inexistente -> 404 y 0 webhooks
+      const notFoundDel = await fetch(`${baseUrl}/api/custom-orders/id-inexistente-999`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(notFoundDel.status, 404);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(capturedWebhooks.length, 0, 'No debe emitir web_order.deleted cuando el pedido no existe');
+
+      // 2. Eliminación exitosa -> 200 OK y Push S2S web_order.deleted
+      const delRes = await fetch(`${baseUrl}/api/custom-orders/${seeded.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(delRes.status, 200);
+      const delBody = await delRes.json();
+      assert.equal(delBody.success, true);
+
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(capturedWebhooks.length, 1);
+      assert.equal(capturedWebhooks[0].url, 'https://ventas.decovintage.online/api/webhooks/web-orders');
+      assert.equal(capturedWebhooks[0].headers['x-webhook-secret'], 's2s_shared_secret_deco_ventas_2026');
+      assert.deepEqual(capturedWebhooks[0].body, {
+        event: 'web_order.deleted',
+        orderNumber: 'CP-872579',
+        externalOrderId: seeded.id,
+      });
+
+      // 3. Verificación unitaria: normalización de #CP-XXXX, timeout AbortController y fail-open en DELETE HTTP
+      const cleanPrefixRes = await notifySalesModuleOrderDeleted({
+        id: 'uuid-prefixed-1',
+        orderNumber: '#CP-990011',
+      });
+      assert.equal(cleanPrefixRes.sent, true);
+      assert.equal(capturedWebhooks[1].body.orderNumber, 'CP-990011');
+      assert.equal(capturedWebhooks[1].body.externalOrderId, 'uuid-prefixed-1');
+
+      __setWebhookFetchForTests(async (_url, init) => {
+        return await new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      });
+
+      const timeoutDelResult = await notifySalesModuleOrderDeleted(
+        { id: 'uuid-del-timeout', orderNumber: 'CP-770011' },
+        { timeoutMs: 30 }
+      );
+      assert.equal(timeoutDelResult.sent, false);
+
+      __setWebhookFetchForTests(async () => {
+        throw new Error('ECONNREFUSED ventas.decovintage.online');
+      });
+
+      const seededOffline = await mockDb.customOrder.create({
+        data: {
+          orderNumber: 'CP-880022',
+          orderSource: 'WEB_CUSTOM',
+          totalPrice: 85.77,
+          totalUnits: 1,
+          status: 'PENDIENTE',
+          items: [],
+        },
+      });
+
+      const offlineDelRes = await fetch(`${baseUrl}/api/custom-orders/${seededOffline.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(offlineDelRes.status, 200, 'El Admin web nunca debe quedar bloqueado si Modulo_Ventas está caído');
+    });
+
+    it('PATCH /api/custom-orders/:id/status emite web_order.status_updated (fail-open), mientras que el callback S2S PATCH /integration/:orderNumber/status NO re-emite webhooks (candado anti-bucle)', async () => {
+      const seeded = await mockDb.customOrder.create({
+        data: {
+          orderNumber: 'CP-654321',
+          orderSource: 'WEB_QUICK_POSTER',
+          totalPrice: 65,
+          totalUnits: 1,
+          status: 'PENDIENTE',
+          customerName: 'Lucía Fernández',
+          customerPhone: '50244112233',
+          items: [],
+        },
+      });
+
+      // 1. Cambio manual de estado desde el panel Admin de decovintage.online -> emite web_order.status_updated
+      const adminPatchRes = await fetch(`${baseUrl}/api/custom-orders/${seeded.id}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'CANCELADO' }),
+      });
+      assert.equal(adminPatchRes.status, 200);
+      const adminPatchBody = await adminPatchRes.json();
+      assert.equal(adminPatchBody.success, true);
+      assert.equal(adminPatchBody.order.status, 'CANCELADO');
+
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(capturedWebhooks.length, 1);
+      assert.equal(capturedWebhooks[0].url, 'https://ventas.decovintage.online/api/webhooks/web-orders');
+      assert.equal(capturedWebhooks[0].headers['x-webhook-secret'], 's2s_shared_secret_deco_ventas_2026');
+      assert.deepEqual(capturedWebhooks[0].body, {
+        event: 'web_order.status_updated',
+        orderNumber: 'CP-654321',
+        status: 'CANCELADO',
+      });
+
+      // 2. CANDADO ANTI-BUCLE S2S: Callback entrante desde Modulo_Ventas NO debe emitir ningún webhook
+      capturedWebhooks = [];
+      const s2sCallbackRes = await fetch(
+        `${baseUrl}/api/custom-orders/integration/${seeded.orderNumber}/status`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-webhook-secret': 's2s_shared_secret_deco_ventas_2026',
+          },
+          body: JSON.stringify({
+            status: 'IMPORTADO',
+            externalSaleNumber: 'VTA-2026-0999',
+          }),
+        }
+      );
+      assert.equal(s2sCallbackRes.status, 200);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(
+        capturedWebhooks.length,
+        0,
+        'CRÍTICO ANTI-BUCLE: updateCustomOrderIntegrationStatus jamás debe re-emitir webhooks hacia Modulo_Ventas'
+      );
+
+      // 3. Resiliencia fail-open cuando Modulo_Ventas da timeout o error HTTP 500
+      __setWebhookFetchForTests(async () => ({ ok: false, status: 502 }));
+      const badGatewayRes = await notifySalesModuleOrderStatusUpdated({
+        orderNumber: '#CP-654321',
+        status: 'COMPLETADO',
+      });
+      assert.equal(badGatewayRes.sent, false);
+      assert.equal(badGatewayRes.status, 502);
+
+      __setWebhookFetchForTests(async () => {
+        throw new Error('ECONNRESET ventas.decovintage.online');
+      });
+      const adminOfflinePatch = await fetch(`${baseUrl}/api/custom-orders/${seeded.id}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'COMPLETADO' }),
+      });
+      assert.equal(adminOfflinePatch.status, 200);
+    });
+
+    it('GET /api/custom-orders/integration/inbox?status=ALL&limit=200 devuelve todas las órdenes vigentes y excluye inmediatamente las eliminadas', async () => {
+      const ordPendiente = await mockDb.customOrder.create({
+        data: {
+          orderNumber: 'CP-300001',
+          orderSource: 'WEB_CART',
+          totalPrice: 65,
+          totalUnits: 1,
+          status: 'PENDIENTE',
+          items: [],
+        },
+      });
+      const ordImportado = await mockDb.customOrder.create({
+        data: {
+          orderNumber: 'CP-300002',
+          orderSource: 'WEB_CUSTOM',
+          totalPrice: 85.77,
+          totalUnits: 1,
+          status: 'IMPORTADO',
+          externalSaleNumber: 'VTA-2026-0102',
+          items: [],
+        },
+      });
+      const ordCancelado = await mockDb.customOrder.create({
+        data: {
+          orderNumber: 'CP-300003',
+          orderSource: 'WEB_QUICK_POSTER',
+          totalPrice: 35,
+          totalUnits: 1,
+          status: 'CANCELADO',
+          items: [],
+        },
+      });
+
+      const allRes = await fetch(`${baseUrl}/api/custom-orders/integration/inbox?status=ALL&limit=200`, {
+        headers: { 'x-webhook-secret': 's2s_shared_secret_deco_ventas_2026' },
+      });
+      assert.equal(allRes.status, 200);
+      const allBody = await allRes.json();
+      assert.equal(allBody.success, true);
+      assert.equal(allBody.count, 3);
+
+      const returnedNumbers = allBody.data.map((o) => o.orderNumber).sort();
+      assert.deepEqual(returnedNumbers, ['CP-300001', 'CP-300002', 'CP-300003']);
+
+      // Al eliminar CP-300001 desde Admin, desaparece de ?status=ALL&limit=200 para reconciliación Pull
+      const delRes = await fetch(`${baseUrl}/api/custom-orders/${ordPendiente.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(delRes.status, 200);
+
+      const afterDelRes = await fetch(`${baseUrl}/api/custom-orders/integration/inbox?status=ALL&limit=200`, {
+        headers: { 'x-webhook-secret': 's2s_shared_secret_deco_ventas_2026' },
+      });
+      assert.equal(afterDelRes.status, 200);
+      const afterDelBody = await afterDelRes.json();
+      assert.equal(afterDelBody.count, 2);
+      assert.deepEqual(
+        afterDelBody.data.map((o) => o.orderNumber).sort(),
+        [ordImportado.orderNumber, ordCancelado.orderNumber].sort()
+      );
     });
   });
 });

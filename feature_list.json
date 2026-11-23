@@ -140,6 +140,30 @@
       ],
       "evidence": "node --test tests/web-orders-s2s-integration.test.js -> 10/10 PASS (sizeId='CUSTOM' canónico y aislamiento de image_1 en pedidos multi-póster); bash ./init.sh -> Exit code 0 (CLEAN STATE: Overall: 100/100, 85/85 tests PASS, vite build OK)",
       "notes": "Revisión forense previa al despliegue en producción solicitada por el propietario."
+    },
+    {
+      "id": "feat-006",
+      "name": "Webhook Push S2S en tiempo real al eliminar o cambiar estado de pedidos (web_order.deleted y web_order.status_updated)",
+      "description": "Implementar y exportar en services/customOrderService.js los emisores asíncronos no bloqueantes notifySalesModuleOrderDeleted (evento 'web_order.deleted' con { event, orderNumber, externalOrderId }) y notifySalesModuleOrderStatusUpdated (evento 'web_order.status_updated' con { event, orderNumber, status }) hacia POST ${getSalesModuleBaseUrl()}/api/webhooks/web-orders con cabecera x-webhook-secret (WEB_ORDERS_WEBHOOK_SECRET || CATALOG_WEBHOOK_SECRET) y AbortController de 5000ms (fail-open); integrar notifySalesModuleOrderDeleted en deleteCustomOrder(id) tras eliminar en PostgreSQL y notifySalesModuleOrderStatusUpdated en updateCustomOrderStatus(id, status) preservando updateCustomOrderIntegrationStatus 100% libre de re-emisión para evitar bucles S2S; y ampliar tests/web-orders-s2s-integration.test.js certificando ambos webhooks, resiliencia ante caídas de red, ausencia de eco circular y reconciliación GET /api/custom-orders/integration/inbox?status=ALL&limit=200.",
+      "area": "s2s-orders-lifecycle-webhooks",
+      "user_visible_behavior": "Al eliminar un pedido o cambiar su estado desde el panel Admin de decovintage.online, Modulo_Ventas recibe la notificación Push S2S en tiempo real (< 100 ms) sin bloquear al administrador ante fallos de red y sin generar bucles circulares en callbacks S2S.",
+      "priority": "P0",
+      "status": "done",
+      "dependencies": [
+        "feat-005"
+      ],
+      "required_files": [
+        "services/customOrderService.js",
+        "tests/web-orders-s2s-integration.test.js",
+        "docs/product-specs/web-orders-and-custom-pricing-s2s.md"
+      ],
+      "verification": [
+        "node --test tests/web-orders-s2s-integration.test.js",
+        "bash ./init.sh",
+        "npm run harness:check"
+      ],
+      "evidence": "node --test tests/web-orders-s2s-integration.test.js -> 13/13 PASS (web_order.deleted post-delete, web_order.status_updated manual Admin, 0 webhooks en callback S2S updateCustomOrderIntegrationStatus y reconciliación ?status=ALL&limit=200); npm run harness:check -> HARNESS_PASS (Overall: 100/100, 88/88 tests PASS, vite build OK); bash ./init.sh -> Exit code 0 (CLEAN STATE)",
+      "notes": "CRÍTICO ANTI-BUCLE S2S: Emitir web_order.status_updated ÚNICAMENTE desde updateCustomOrderStatus(id, status) (acción manual del Admin web) y NUNCA desde updateCustomOrderIntegrationStatus (callback entrante de Modulo_Ventas). Ver docs/product-specs/web-orders-and-custom-pricing-s2s.md §5."
     }
   ]
 }
