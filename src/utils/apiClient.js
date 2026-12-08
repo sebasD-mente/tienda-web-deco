@@ -472,13 +472,24 @@ export async function apiDeleteCustomOrder(id) {
 
 /**
  * Analiza la imagen de un póster mediante visión multimodal con Gemini (Admin).
- * @param {string|{ dataUrl?: string, imageUrl?: string }} payload
- * @returns {Promise<{ success: boolean, analysis: { title: string, subtitle: string, description: string, category: string, franchiseId: string, modelUsed: string } }>}
+ * @param {string|{ dataUrl?: string, imageUrl?: string, hint?: string, fileName?: string }} payload
+ * @param {{ hint?: string, fileName?: string }} [extraOptions]
+ * @returns {Promise<{ success: boolean, analysis: { title: string, subtitle: string, description: string, category: string, franchiseId: string, confidence?: 'high'|'medium'|'low', uncertaintyNote?: string, groundedWithSearch?: boolean, modelUsed: string } }>}
  */
-export async function apiAnalyzePosterImage(payload) {
-  const body = typeof payload === 'string'
+export async function apiAnalyzePosterImage(payload, extraOptions = {}) {
+  const baseBody = typeof payload === 'string'
     ? (payload.startsWith('data:') ? { dataUrl: payload } : { imageUrl: payload })
-    : payload;
+    : { ...(payload || {}) };
+
+  const hint = typeof extraOptions?.hint === 'string' ? extraOptions.hint : baseBody.hint;
+  const fileName = typeof extraOptions?.fileName === 'string' ? extraOptions.fileName : baseBody.fileName;
+
+  const body = {
+    ...baseBody,
+    ...(hint && hint.trim() ? { hint: hint.trim().slice(0, 200) } : {}),
+    ...(fileName && fileName.trim() ? { fileName: fileName.trim().slice(0, 160) } : {})
+  };
+
   const res = await fetch('/api/catalog/analyze-poster-image', {
     method: 'POST',
     headers: getHeaders(true),

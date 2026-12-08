@@ -306,4 +306,19 @@ describe('💻 Suite de Integridad de Contratos React y Flujo de Checkout (Harne
       }
     }
   });
+
+  it('9. AdminCreatePosterTab.jsx expone pista contextual para IA, alerta accesible de baja confianza y cero window.confirm/alert', () => {
+    const content = fs.readFileSync(
+      path.join(projectRoot, 'src', 'components', 'admin', 'AdminCreatePosterTab.jsx'),
+      'utf-8'
+    );
+
+    assert.ok(content.includes('id="poster-ai-hint"'), 'AdminCreatePosterTab.jsx debe incluir el input accesible poster-ai-hint');
+    assert.ok(content.includes('htmlFor="poster-ai-hint"'), 'AdminCreatePosterTab.jsx debe vincular label htmlFor="poster-ai-hint"');
+    assert.ok(content.includes('hint: effectiveHint') && content.includes('fileName: effectiveFileName'), 'handleAnalyzeWithAI debe enviar hint y fileName al cliente API');
+    assert.ok(content.includes("aiMeta?.confidence === 'low'"), 'AdminCreatePosterTab.jsx debe renderizar advertencia cuando la confianza de IA es baja');
+    assert.ok(content.includes('role="status"'), 'AdminCreatePosterTab.jsx debe anunciar el estado de confianza con role="status"');
+    assert.equal(content.includes('window.confirm'), false, 'AdminCreatePosterTab.jsx no debe usar window.confirm');
+    assert.equal(/\balert\s*\(/.test(content), false, 'AdminCreatePosterTab.jsx no debe usar alert()');
+  });
 });

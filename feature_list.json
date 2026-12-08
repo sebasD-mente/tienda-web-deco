@@ -164,6 +164,34 @@
       ],
       "evidence": "node --test tests/web-orders-s2s-integration.test.js -> 13/13 PASS (web_order.deleted post-delete, web_order.status_updated manual Admin, 0 webhooks en callback S2S updateCustomOrderIntegrationStatus y reconciliación ?status=ALL&limit=200); npm run harness:check -> HARNESS_PASS (Overall: 100/100, 88/88 tests PASS, vite build OK); bash ./init.sh -> Exit code 0 (CLEAN STATE)",
       "notes": "CRÍTICO ANTI-BUCLE S2S: Emitir web_order.status_updated ÚNICAMENTE desde updateCustomOrderStatus(id, status) (acción manual del Admin web) y NUNCA desde updateCustomOrderIntegrationStatus (callback entrante de Modulo_Ventas). Ver docs/product-specs/web-orders-and-custom-pricing-s2s.md §5."
+    },
+    {
+      "id": "feat-007",
+      "name": "Blindaje anti-alucinación del motor de visión IA (Gemini 4 Hydrogen, Google Search Grounding, confianza y pista contextual Admin)",
+      "description": "Actualizar services/posterVisionService.js para priorizar gemini-4-hydrogen con failover determinista (gemini-3.8-flash -> gemini-3.6-flash), activar Grounding con Google Search (tools: [{ googleSearch: {} }]) con fallback seguro si la herramienta no está disponible, incorporar fecha actual dinámica y protocolo anti-alucinación estricto (prohibido adivinar artistas/álbumes ante imágenes sin texto o no verificables, emitiendo confidence: 'high'|'medium'|'low', uncertaintyNote y groundedWithSearch), añadir soporte de pista opcional (hint) y extracción segura de nombre de archivo (extractSafeFilenameHint ignorando hashes CDN como 0x1900-... o IMG_*), y exponer en routes/catalogRoutes.js, src/utils/apiClient.js y src/components/admin/AdminCreatePosterTab.jsx el campo opcional 'Pista / Contexto para la IA' y el aviso accesible de baja confianza al analizar o regenerar obras, manteniendo cero generación de tags/sizes y actualizando scripts/verify-gemini-models.js y suites de prueba.",
+      "area": "admin-vision-ai-grounding",
+      "user_visible_behavior": "Al subir portadas recientes (2026+) o sin texto en Agregar Nueva Obra, la IA verifica datos reales mediante Google Search con Gemini 4 Hydrogen, evita inventar bandas o álbumes falsos reportando baja confianza cuando falta contexto, y permite al administrador dar una pista rápida (ej. 'Álvaro Díaz Omakase') y regenerar una ficha 100% exacta.",
+      "priority": "P0",
+      "status": "done",
+      "dependencies": [
+        "feat-006"
+      ],
+      "required_files": [
+        "services/posterVisionService.js",
+        "routes/catalogRoutes.js",
+        "src/utils/apiClient.js",
+        "src/components/admin/AdminCreatePosterTab.jsx",
+        "scripts/verify-gemini-models.js",
+        "tests/posterVisionService.test.js",
+        "tests/frontend-contracts.test.js"
+      ],
+      "verification": [
+        "node --test tests/posterVisionService.test.js tests/frontend-contracts.test.js",
+        "bash ./init.sh",
+        "npm run harness:check"
+      ],
+      "evidence": "node --test tests/posterVisionService.test.js tests/frontend-contracts.test.js -> 18/18 PASS (Gemini 4 Hydrogen primario + Search Grounding, extractSafeFilenameHint, parseVisionJsonPayload, confidence/uncertaintyNote y contratos UI de AdminCreatePosterTab); E2E real sobre portada OMAKASE sin texto: sin pista -> confidence='low' sin alucinar Korn, con pista 'Álvaro Díaz Omakase' -> 'Álvaro Díaz' / 'OMAKASE (2026)' / MUSICA / portadas-de-discos / confidence='high'; npm run harness:check -> HARNESS_PASS (Overall: 100/100, 91/91 tests PASS, vite build OK); bash ./init.sh -> Exit code 0 (CLEAN STATE)",
+      "notes": "Preservar prohibición absoluta de emitir posters.tags o sizes desde la IA (memory/topics/deco-vintage-context.md)."
     }
   ]
 }

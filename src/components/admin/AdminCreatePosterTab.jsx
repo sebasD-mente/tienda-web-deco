@@ -56,8 +56,11 @@ export default function AdminCreatePosterTab({
   const [isUploading,  setIsUploading]  = useState(false);
   const [isSaving,     setIsSaving]     = useState(false);
   const [isAnalyzingAI, setIsAnalyzingAI] = useState(false);
+  const [aiHint,        setAiHint]        = useState('');
+  const [aiMeta,        setAiMeta]        = useState(null);
 
   const fileInputRef = useRef(null);
+  const aiHintInputRef = useRef(null);
   const prevEditingIdRef = useRef(editingPoster?.id || null);
 
   // ── Populate form ONLY when editingPoster reference actually switches ────────
@@ -81,6 +84,8 @@ export default function AdminCreatePosterTab({
         setThumbUrl(editingPoster.thumbUrl || editingPoster.thumb || '');
         set_base64Full('');
         setImageMeta(null);
+        setAiHint('');
+        setAiMeta(null);
         if (Array.isArray(editingPoster.sizes) && editingPoster.sizes.length > 0) {
           setSelectedSizeIds(editingPoster.sizes.map(s => s.sizeId || s.id));
         } else if (Array.isArray(editingPoster.availableSizes) && editingPoster.availableSizes.length > 0) {
@@ -119,6 +124,8 @@ export default function AdminCreatePosterTab({
     setThumbUrl('');
     set_base64Full('');
     setImageMeta(null);
+    setAiHint('');
+    setAiMeta(null);
     setSelectedSizeIds(STANDARD_5_SIZES);
   };
 
@@ -157,20 +164,39 @@ export default function AdminCreatePosterTab({
   // RESULTADO: En el submit, imageUrl/thumbUrl ya son URLs del VPS SSD — nunca base64.
 
   // ── Análisis de Visión IA ────────────────────────────────────────────────────
-  const handleAnalyzeWithAI = async (sourceImage) => {
+  const handleAnalyzeWithAI = async (sourceImage, extraOptions = {}) => {
     const target = sourceImage || _base64Full || imageUrl;
     if (!target) {
       onShowToast('Selecciona o sube una imagen primero para analizarla con IA.', 'info');
       return;
     }
 
+    const effectiveHint = (extraOptions.hint !== undefined ? extraOptions.hint : aiHint).trim();
+    const effectiveFileName = extraOptions.fileName !== undefined
+      ? extraOptions.fileName
+      : (imageMeta?.name || '');
+
     setIsAnalyzingAI(true);
     try {
-      const res = await apiAnalyzePosterImage(target);
+      const res = await apiAnalyzePosterImage(target, {
+        hint: effectiveHint,
+        fileName: effectiveFileName
+      });
       if (res?.success && res.analysis) {
-        const { title: aiTitle, subtitle: aiSubtitle, description: aiDesc, category: aiCat, franchiseId: aiFranchise } = res.analysis;
+        const {
+          title: aiTitle,
+          subtitle: aiSubtitle,
+          description: aiDesc,
+          category: aiCat,
+          franchiseId: aiFranchise,
+          confidence: aiConfidence = 'high',
+          uncertaintyNote: aiUncertaintyNote = '',
+          groundedWithSearch: aiGrounded = false,
+          modelUsed: aiModelUsed = ''
+        } = res.analysis;
+
         if (aiTitle) setTitle(aiTitle);
-        if (aiSubtitle) setSubtitle(aiSubtitle);
+        if (aiSubtitle !== undefined) setSubtitle(aiSubtitle || '');
         if (aiDesc) setDescription(aiDesc);
         if (aiCat && activeCategories.some(c => c.id === aiCat)) {
           setCategory(aiCat);
@@ -178,7 +204,21 @@ export default function AdminCreatePosterTab({
         if (aiFranchise !== undefined) {
           setFranchiseId(aiFranchise || '');
         }
-        onShowToast('✨ Ficha autocompletada con IA. Revisa los datos y elige los tamaños.', 'success');
+
+        setAiMeta({
+          confidence: aiConfidence,
+          uncertaintyNote: aiUncertaintyNote,
+          groundedWithSearch: Boolean(aiGrounded),
+          modelUsed: aiModelUsed
+        });
+
+        if (aiConfidence === 'low') {
+          onShowToast('⚠️ La IA detectó baja confianza (imagen sin texto identificable). Escribe una pista rápida y pulsa Regenerar con IA.', 'info');
+        } else if (aiGrounded) {
+          onShowToast('✨ Ficha verificada con IA y búsqueda web. Revisa los datos y elige los tamaños.', 'success');
+        } else {
+          onShowToast('✨ Ficha autocompletada con IA. Revisa los datos y elige los tamaños.', 'success');
+        }
       } else {
         onShowToast('La IA no pudo procesar la imagen en este intento.', 'error');
       }
@@ -197,6 +237,7 @@ export default function AdminCreatePosterTab({
     try {
       // PASO 1: Optimización local
       setIsOptimizing(true);
+      setAiMeta(null);
       const result = await optimizeImageFile(file);
       set_base64Full(result.fullDataUrl);
       setImageMeta({
@@ -207,7 +248,10 @@ export default function AdminCreatePosterTab({
       setIsOptimizing(false);
 
       // Disparo automático y paralelo de Visión IA mientras la imagen se sube a GCS/VPS
-      handleAnalyzeWithAI(result.fullDataUrl);
+      handleAnalyzeWithAI(result.fullDataUrl, {
+        fileName: result.fileName,
+        hint: aiHint
+      });
 
       // PASO 2: Subida al VPS con Sharp
       setIsUploading(true);
@@ -425,7 +469,7 @@ export default function AdminCreatePosterTab({
                   <div style={{ display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
                     <button
                       type="button"
-                      onClick={() => handleAnalyzeWithAI(_base64Full || imageUrl)}
+                      onClick={() => handleAnalyzeWithAI(_base64Full || imageUrl, { hint: aiHint })}
                       className="btn-secondary"
                       style={{
                         padding: '4px 12px',
@@ -460,6 +504,8 @@ export default function AdminCreatePosterTab({
                         setThumbUrl('');
                         set_base64Full('');
                         setImageMeta(null);
+                        setAiHint('');
+                        setAiMeta(null);
                       }}
                       style={{ background: 'none', border: 'none', color: '#ef4444', fontSize: '0.75rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
                     >
@@ -467,6 +513,94 @@ export default function AdminCreatePosterTab({
                       <span>Quitar</span>
                     </button>
                   </div>
+
+                  {/* Pista opcional para evitar alucinaciones en portadas sin texto o lanzamientos nuevos */}
+                  <div style={{ marginTop: '10px' }}>
+                    <label
+                      htmlFor="poster-ai-hint"
+                      style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '4px' }}
+                    >
+                      Pista / Contexto para la IA (Opcional — útil en portadas sin texto o álbumes recientes):
+                    </label>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <input
+                        id="poster-ai-hint"
+                        ref={aiHintInputRef}
+                        name="aiHint"
+                        type="text"
+                        maxLength={200}
+                        placeholder="Ej. Álvaro Díaz - Omakase, Olivia Rodrigo, Porsche 911 GT3..."
+                        value={aiHint}
+                        onChange={e => setAiHint(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            if (!isAnalyzingAI && !isOptimizing) {
+                              handleAnalyzeWithAI(_base64Full || imageUrl, { hint: aiHint });
+                            }
+                          }
+                        }}
+                        style={{
+                          flex: '1 1 240px',
+                          padding: '7px 11px',
+                          background: '#0a0e18',
+                          border: aiMeta?.confidence === 'low' ? '1px solid rgba(245, 158, 11, 0.7)' : '1px solid var(--border-subtle)',
+                          borderRadius: '8px',
+                          color: '#fff',
+                          fontSize: '0.8rem',
+                          outline: 'none'
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Indicador de confianza / verificación de IA */}
+                  {aiMeta?.confidence === 'low' && (
+                    <div
+                      role="status"
+                      style={{
+                        marginTop: '10px',
+                        padding: '9px 12px',
+                        borderRadius: '8px',
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        border: '1px solid rgba(245, 158, 11, 0.45)',
+                        color: '#fde68a',
+                        fontSize: '0.76rem',
+                        lineHeight: 1.45,
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '8px'
+                      }}
+                    >
+                      <AlertCircle size={15} color="#f59e0b" style={{ flexShrink: 0, marginTop: '2px' }} />
+                      <div>
+                        <strong style={{ color: '#fbbf24' }}>Baja confianza en la identificación automática:</strong>{' '}
+                        {aiMeta.uncertaintyNote || 'La imagen no contiene texto suficiente para confirmar la obra exacta. Escribe el artista, álbum o película en el campo de pista y pulsa «Regenerar con IA».'}
+                      </div>
+                    </div>
+                  )}
+                  {aiMeta && aiMeta.confidence !== 'low' && (
+                    <div
+                      role="status"
+                      style={{
+                        marginTop: '8px',
+                        fontSize: '0.72rem',
+                        color: aiMeta.confidence === 'high' ? '#34d399' : '#93c5fd',
+                        fontWeight: 700,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        flexWrap: 'wrap'
+                      }}
+                    >
+                      <span>
+                        {aiMeta.confidence === 'high' ? '✓ Identificación IA verificada' : 'ℹ Identificación IA con confianza media'}
+                      </span>
+                      {aiMeta.groundedWithSearch && (
+                        <span style={{ color: '#00f2fe', opacity: 0.9 }}>• Verificado con Google Search</span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (

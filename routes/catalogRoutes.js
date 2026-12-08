@@ -867,14 +867,19 @@ router.post('/catalog/sync-embeddings', requireAuth, async (req, res) => {
 // ── POST /api/catalog/analyze-poster-image (Admin — AI Vision Auto-Fill) ──
 router.post('/catalog/analyze-poster-image', requireAuth, async (req, res) => {
   try {
-    const { dataUrl, imageUrl } = req.body || {};
+    const { dataUrl, imageUrl, hint, fileName } = req.body || {};
     if (!dataUrl && !imageUrl) {
       return res.status(400).json({
         error: 'Debes proporcionar un "dataUrl" en base64 o una "imageUrl" válida para el análisis.'
       });
     }
 
-    const result = await analyzePosterImageWithVision({ dataUrl, imageUrl });
+    const result = await analyzePosterImageWithVision({
+      dataUrl,
+      imageUrl,
+      hint: typeof hint === 'string' ? hint.slice(0, 200) : '',
+      fileName: typeof fileName === 'string' ? fileName.slice(0, 160) : ''
+    });
     return res.status(200).json({
       success: true,
       analysis: result

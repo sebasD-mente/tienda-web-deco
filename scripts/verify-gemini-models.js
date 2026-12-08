@@ -30,6 +30,9 @@ const rootDir = path.resolve(__dirname, '..');
 // Catálogo Oficial Vigente Upstream (Sincronizado con MCP gemini_list_models y gemini-api-guides/models.md)
 export const OFFICIAL_GEMINI_MODELS = new Set([
   // 1. Modelos Flagship de Razonamiento, Código y Agentes (Gemini 4 & Gemini 3 Series)
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-4-hydrogen',
   'gemini-4-argon',
   'gemini-3.8-flash',
   'gemini-3.8-flash-low',
